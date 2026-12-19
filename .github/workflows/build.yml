@@ -23,10 +23,8 @@ jobs:
 
     steps:
       - name: Checkout EscapeV-Kernel
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          fetch-depth: 1
+        run: |
+          curl -sSL "https://codeload.github.com/${{ github.repository }}/tar.gz/refs/heads/${{ github.ref_name }}" | tar -xz --strip-components=1
 
       - name: Set up Environment Variables
         run: |
