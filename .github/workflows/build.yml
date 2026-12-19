@@ -1,0 +1,166 @@
+name: Build EscapeV Kernel (17-susfs)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 17-susfs
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+      - 'Documentation/**'
+      - '.gitignore'
+      - 'LICENSE'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build EscapeV (veux / 17-susfs)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout EscapeV-Kernel
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up Environment Variables
+        run: |
+          BUILD_DATE=$(date -u +%Y%m%d)
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-8)
+          echo "BUILD_DATE=${BUILD_DATE}" >> $GITHUB_ENV
+          echo "SHORT_SHA=${SHORT_SHA}" >> $GITHUB_ENV
+          echo "DEFCONFIG=veux_defconfig" >> $GITHUB_ENV
+          echo "ZIP_NAME=EscapeV-SUSFS-veux-${BUILD_DATE}-${SHORT_SHA}.zip" >> $GITHUB_ENV
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            git libssl-dev libelf-dev lz4 xz-utils zip python3
+
+      - name: Download & Set up latest LLVM
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p llvm
+          for attempt in 1 2 3 4 5; do
+            echo "Download attempt $attempt"
+            rm -f llvm.tar.xz
+            if gh release download \
+                 --repo llvm/llvm-project \
+                 --pattern 'LLVM-*-Linux-X64.tar.xz' \
+                 --output llvm.tar.xz \
+               && xz -t llvm.tar.xz; then
+              echo "Download verified"
+              break
+            fi
+            if [ "$attempt" = "5" ]; then
+              echo "::error::LLVM download failed after 5 attempts"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          tar -xJf llvm.tar.xz --strip-components=1 -C llvm
+          rm llvm.tar.xz
+          echo "$GITHUB_WORKSPACE/llvm/bin" >> $GITHUB_PATH
+          llvm/bin/clang --version
+          llvm/bin/ld.lld --version
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: escapev-17-susfs-${{ github.sha }}
+          restore-keys: escapev-17-susfs-
+          max-size: 4G
+
+      - name: Configure Kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$GITHUB_WORKSPACE/llvm/bin:$PATH"
+
+          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            ${DEFCONFIG}
+
+          bash ./scripts/config --file out/.config -e THINLTO
+
+          make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
+
+      - name: Compile Kernel & DTB
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$GITHUB_WORKSPACE/llvm/bin:$PATH"
+          export KBUILD_BUILD_USER="SagarMahto"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          make -j$(nproc --all) O=out ARCH=arm64 \
+            CC="ccache clang" LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" \
+            Image dtbs
+
+      - name: Verify Build Outputs
+        run: |
+          if [ ! -f out/arch/arm64/boot/Image ]; then
+            echo "::error::Kernel Image was not generated!"
+            exit 1
+          fi
+          DTB_PATH=$(find out/arch/arm64/boot/dts -name "veux.dtb" | head -n 1)
+          if [ -z "$DTB_PATH" ] || [ ! -f "$DTB_PATH" ]; then
+            echo "::error::veux.dtb was not generated!"
+            exit 1
+          fi
+          echo "Kernel Image size: $(stat -c%s out/arch/arm64/boot/Image) bytes"
+          echo "Found DTB: $DTB_PATH (size: $(stat -c%s "$DTB_PATH") bytes)"
+          echo "DTB_PATH=$DTB_PATH" >> $GITHUB_ENV
+
+      - name: Package AnyKernel3 Zip (keeps existing OrangeFox ramdisk)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/sagarpm28/VectorKernel.git _vk_ak3
+          mkdir -p package_ak3
+          cp -r _vk_ak3/anykernel/* package_ak3/
+          rm -rf _vk_ak3
+
+          cp out/arch/arm64/boot/Image package_ak3/Image
+          cp "$DTB_PATH" package_ak3/dtb
+
+          if [ -f package_ak3/module.prop ]; then
+            sed -i "s/^id=.*/id=escapev_kernel/" package_ak3/module.prop
+            sed -i "s/^name=.*/name=EscapeV Kernel (SUSFS)/" package_ak3/module.prop
+            sed -i "s/^version=.*/version=5.4.302-EscapeV-SUSFS-${SHORT_SHA}/" package_ak3/module.prop
+          fi
+
+          chmod +x package_ak3/anykernel.sh \
+                   package_ak3/META-INF/com/google/android/update-binary \
+                   package_ak3/tools/* \
+                   package_ak3/customize.sh \
+                   package_ak3/action.sh 2>/dev/null || true
+
+          cd package_ak3
+          zip -r9 "../${ZIP_NAME}" * -x ".git*" "README.md"
+          cd ..
+          sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
+
+          mkdir -p build_output
+          cp "${ZIP_NAME}" "${ZIP_NAME}.sha256" out/arch/arm64/boot/Image "$DTB_PATH" build_output/
+          ls -lh build_output/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EscapeV-SUSFS-veux-${{ env.BUILD_DATE }}-${{ env.SHORT_SHA }}
+          path: build_output/*
+          retention-days: 14
