@@ -141,6 +141,9 @@ jobs:
           cp out/arch/arm64/boot/Image package_ak3/Image
           cp "$DTB_PATH" package_ak3/dtb
 
+          # Keep dtbo intact (do not zero out dtbo — HyperOS ports need it)
+          sed -i '/^erase_dtbo;/d' package_ak3/anykernel.sh
+
           if [ -f package_ak3/module.prop ]; then
             sed -i "s/^id=.*/id=escapev_kernel/" package_ak3/module.prop
             sed -i "s/^name=.*/name=EscapeV Kernel (SUSFS)/" package_ak3/module.prop
